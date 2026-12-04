@@ -75,13 +75,54 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_PATH: ${{ steps.find-apk.outputs.apk_path }}
+          APK_NAME: ${{ steps.find-apk.outputs.apk_name }}
         run: |
           TAG="hentaila-latest"
           TITLE="HentaiLa (Debug APK)"
-          NOTES="Compilación automática de la extensión HentaiLa para Aniyomi (commit \`${GITHUB_SHA::7}\`, ejecución #${GITHUB_RUN_NUMBER})."
+          BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          NOTES_FILE=$(mktemp)
+          cat <<EOF > "$NOTES_FILE"
+          ## HentaiLa para Aniyomi – Extensión modificada
+
+          Esta es una compilación de la extensión **HentaiLa** para **Aniyomi** que incorpora mejoras en el sistema de filtrado del catálogo.
+
+          ### Novedades y características
+          - Selección múltiple de géneros.
+          - **Filtro AND (Y):** muestra publicaciones que contienen todos los géneros seleccionados.
+          - **Filtro OR (O):** muestra publicaciones que contienen al menos uno de los géneros seleccionados (predeterminado).
+          - Optimización de consultas mediante caché.
+          - Control de solicitudes simultáneas.
+          - Paginación de resultados sin duplicados.
+
+          ### ¿Qué archivo debes descargar?
+          Si deseas instalar la extensión en tu dispositivo Android, descarga únicamente el archivo:
+
+          - \`${APK_NAME}\` *(instalador de la extensión para Android)*
+
+          Los archivos \`Source code (zip)\` y \`Source code (tar.gz)\` contienen el código fuente del proyecto y están destinados a desarrolladores. **No son necesarios para instalar la extensión.**
+
+          ### Instalación
+          1. Descarga \`${APK_NAME}\` desde **Assets**.
+          2. Abre el archivo en tu dispositivo Android.
+          3. Autoriza la instalación si el sistema lo solicita.
+          4. Completa la instalación.
+          5. Abre Aniyomi y comprueba que la extensión esté disponible.
+
+          ### Información técnica de esta compilación
+          - **Fecha de publicación:** ${BUILD_DATE}
+          - **Commit de origen:** \`${GITHUB_SHA}\`
+          - **Identificador de compilación:** #${GITHUB_RUN_NUMBER} (Run ID: \`${GITHUB_RUN_ID}\`)
+          - **Estado de compilación:** Exitosa (\`:src:es:hentaila:assembleDebug\`)
+          - **SHA-256 del APK (\`${APK_NAME}\`):** \`${APK_SHA256}\`
+
+          *Compilado automáticamente mediante GitHub Actions.*
+          EOF
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$GITHUB_SHA"
           else
-            gh release create "$TAG" "$APK_PATH" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release create "$TAG" "$APK_PATH" --title "$TITLE" --notes-file "$NOTES_FILE" --target "$GITHUB_SHA"
           fi
+          rm -f "$NOTES_FILE"
