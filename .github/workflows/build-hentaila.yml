@@ -1,0 +1,87 @@
+name: Build HentaiLa APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'anime-extensions-master/src/es/hentaila/**'
+      - 'anime-extensions-master/core/**'
+      - 'anime-extensions-master/gradle/**'
+      - 'anime-extensions-master/build.gradle.kts'
+      - 'anime-extensions-master/settings.gradle.kts'
+      - '.github/workflows/build-hentaila.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-hentaila-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build HentaiLa Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: anime-extensions-master
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build HentaiLa APK
+        run: ./gradlew :src:es:hentaila:assembleDebug --no-daemon
+
+      - name: Locate generated APK
+        id: find-apk
+        run: |
+          APK_PATH=$(find src/es/hentaila/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "No APK was generated!"
+            exit 1
+          fi
+          echo "apk_path=anime-extensions-master/$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$APK_PATH")" >> "$GITHUB_OUTPUT"
+          echo "Generated APK: $APK_PATH"
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hentaila-debug-apk
+          path: ${{ steps.find-apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_PATH: ${{ steps.find-apk.outputs.apk_path }}
+        run: |
+          TAG="hentaila-latest"
+          TITLE="HentaiLa (Debug APK)"
+          NOTES="Compilación automática de la extensión HentaiLa para Aniyomi (commit \`${GITHUB_SHA::7}\`, ejecución #${GITHUB_RUN_NUMBER})."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+          else
+            gh release create "$TAG" "$APK_PATH" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
