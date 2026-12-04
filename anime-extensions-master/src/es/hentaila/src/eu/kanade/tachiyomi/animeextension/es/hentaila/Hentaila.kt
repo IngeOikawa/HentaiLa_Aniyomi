@@ -160,14 +160,10 @@ abstract class Hentaila :
     private val fetchSemaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
     private val cacheMutex = Mutex()
     private val andResultsCache = object : LinkedHashMap<AndFilterKey, CachedAndResults>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AndFilterKey, CachedAndResults>?): Boolean {
-            return size > MAX_AND_CACHE_ENTRIES
-        }
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AndFilterKey, CachedAndResults>?): Boolean = size > MAX_AND_CACHE_ENTRIES
     }
     private val serieGenresCache = object : LinkedHashMap<String, Set<String>>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Set<String>>?): Boolean {
-            return size > MAX_SERIE_GENRE_CACHE_ENTRIES
-        }
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Set<String>>?): Boolean = size > MAX_SERIE_GENRE_CACHE_ENTRIES
     }
 
     override fun popularAnimeRequest(page: Int) = GET(
