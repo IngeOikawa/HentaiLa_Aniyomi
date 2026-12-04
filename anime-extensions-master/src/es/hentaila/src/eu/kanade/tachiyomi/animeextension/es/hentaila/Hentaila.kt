@@ -69,9 +69,11 @@ abstract class Hentaila :
         private const val CDN_BASE_URL = "https://cdn.hentaila.com"
         private const val CATALOG_PAGE_SIZE = 20
         private const val MAX_CONCURRENT_REQUESTS = 5
-        private const val MAX_AND_CACHE_ENTRIES = 10
-        private const val MAX_SERIE_GENRE_CACHE_ENTRIES = 500
-        private const val AND_CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val MAX_SORTED_CACHE_ENTRIES = 10
+        private const val MAX_SERIE_META_CACHE_ENTRIES = 1500
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val ORDER_EPISODES_DESC = "episodes_desc"
+        private const val ORDER_EPISODES_ASC = "episodes_asc"
 
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_DEFAULT = "1080"
@@ -144,7 +146,13 @@ abstract class Hentaila :
         val totalRecords: Int,
     )
 
-    private data class AndFilterKey(
+    private data class SerieMetadata(
+        val genres: Set<String>,
+        val episodesCount: Int,
+    )
+
+    private data class SortedFilterKey(
+        val genreMode: String,
         val genres: List<String>,
         val order: String,
         val statusOngoing: Boolean,
@@ -152,18 +160,18 @@ abstract class Hentaila :
         val uncensored: Boolean,
     )
 
-    private data class CachedAndResults(
+    private data class CachedSearchResults(
         val animes: List<SAnime>,
         val timestampMs: Long,
     )
 
     private val fetchSemaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
     private val cacheMutex = Mutex()
-    private val andResultsCache = object : LinkedHashMap<AndFilterKey, CachedAndResults>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AndFilterKey, CachedAndResults>?): Boolean = size > MAX_AND_CACHE_ENTRIES
+    private val sortedResultsCache = object : LinkedHashMap<SortedFilterKey, CachedSearchResults>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SortedFilterKey, CachedSearchResults>?): Boolean = size > MAX_SORTED_CACHE_ENTRIES
     }
-    private val serieGenresCache = object : LinkedHashMap<String, Set<String>>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Set<String>>?): Boolean = size > MAX_SERIE_GENRE_CACHE_ENTRIES
+    private val serieMetadataCache = object : LinkedHashMap<String, SerieMetadata>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SerieMetadata>?): Boolean = size > MAX_SERIE_META_CACHE_ENTRIES
     }
 
     override fun popularAnimeRequest(page: Int) = GET(
@@ -199,8 +207,8 @@ abstract class Hentaila :
 
                     is OrderFilter -> {
                         val order = filter.toUriPart()
-                        if (order.isNotEmpty()) {
-                            urlBuilder.addQueryParameter("filter", order)
+                        if (order.isNotEmpty() && !isEpisodeCountOrder(order)) {
+                            urlBuilder.addQueryParameter("order", order)
                         }
                     }
 
@@ -223,6 +231,8 @@ abstract class Hentaila :
         return GET(urlBuilder.build().toString(), headers)
     }
 
+    private fun isEpisodeCountOrder(order: String): Boolean = order == ORDER_EPISODES_DESC || order == ORDER_EPISODES_ASC
+
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (query.isNotEmpty()) {
             return super.getSearchAnime(page, query, filters)
@@ -237,17 +247,22 @@ abstract class Hentaila :
             ?.distinct()
             .orEmpty()
 
-        // Default OR mode, or 0/1 genre selected: native backend query handles it directly.
-        if (genreMode != "and" || selectedGenres.size <= 1) {
+        val order = filterList.firstInstanceOrNull<OrderFilter>()?.toUriPart().orEmpty()
+        val needsAndFiltering = genreMode == "and" && selectedGenres.size > 1
+        val needsEpisodeCountSort = isEpisodeCountOrder(order)
+
+        // Native backend handles OR (or 0/1 genre) with native order values directly.
+        if (!needsAndFiltering && !needsEpisodeCountSort) {
             return super.getSearchAnime(page, query, filters)
         }
 
-        val order = filterList.firstInstanceOrNull<OrderFilter>()?.toUriPart().orEmpty()
         val statusOngoing = filterList.firstInstanceOrNull<StatusOngoingFilter>()?.state ?: false
         val statusCompleted = filterList.firstInstanceOrNull<StatusCompletedFilter>()?.state ?: false
         val uncensored = filterList.firstInstanceOrNull<UncensoredFilter>()?.state ?: false
 
-        val cacheKey = AndFilterKey(
+        val effectiveMode = if (needsAndFiltering) "and" else "or"
+        val cacheKey = SortedFilterKey(
+            genreMode = effectiveMode,
             genres = selectedGenres.sorted(),
             order = order,
             statusOngoing = statusOngoing,
@@ -257,10 +272,11 @@ abstract class Hentaila :
 
         val now = System.currentTimeMillis()
         val cached = cacheMutex.withLock {
-            andResultsCache[cacheKey]?.takeIf { now - it.timestampMs < AND_CACHE_TTL_MS }
+            sortedResultsCache[cacheKey]?.takeIf { now - it.timestampMs < CACHE_TTL_MS }
         }
 
-        val fullResults = cached?.animes ?: fetchAndFilteredAnimes(
+        val fullResults = cached?.animes ?: buildFilteredAndSortedAnimes(
+            needsAndFiltering = needsAndFiltering,
             selectedGenres = selectedGenres,
             order = order,
             statusOngoing = statusOngoing,
@@ -268,7 +284,7 @@ abstract class Hentaila :
             uncensored = uncensored,
         ).also { results ->
             cacheMutex.withLock {
-                andResultsCache[cacheKey] = CachedAndResults(results, System.currentTimeMillis())
+                sortedResultsCache[cacheKey] = CachedSearchResults(results, System.currentTimeMillis())
             }
         }
 
@@ -278,6 +294,116 @@ abstract class Hentaila :
         }
         val toIndex = minOf(fromIndex + CATALOG_PAGE_SIZE, fullResults.size)
         return AnimesPage(fullResults.subList(fromIndex, toIndex), toIndex < fullResults.size)
+    }
+
+    private suspend fun buildFilteredAndSortedAnimes(
+        needsAndFiltering: Boolean,
+        selectedGenres: List<String>,
+        order: String,
+        statusOngoing: Boolean,
+        statusCompleted: Boolean,
+        uncensored: Boolean,
+    ): List<SAnime> {
+        val nativeOrder = if (isEpisodeCountOrder(order)) "" else order
+        val filtered = if (needsAndFiltering) {
+            fetchAndFilteredAnimes(
+                selectedGenres = selectedGenres,
+                order = nativeOrder,
+                statusOngoing = statusOngoing,
+                statusCompleted = statusCompleted,
+                uncensored = uncensored,
+            )
+        } else {
+            fetchAllOrCatalogAnimes(
+                selectedGenres = selectedGenres,
+                order = nativeOrder,
+                statusOngoing = statusOngoing,
+                statusCompleted = statusCompleted,
+                uncensored = uncensored,
+            )
+        }
+
+        if (!isEpisodeCountOrder(order) || filtered.isEmpty()) {
+            return filtered
+        }
+
+        return sortByEpisodeCount(filtered, descending = order == ORDER_EPISODES_DESC)
+    }
+
+    private suspend fun fetchAllOrCatalogAnimes(
+        selectedGenres: List<String>,
+        order: String,
+        statusOngoing: Boolean,
+        statusCompleted: Boolean,
+        uncensored: Boolean,
+    ): List<SAnime> = coroutineScope {
+        val firstPage = fetchCatalogPage(
+            page = 1,
+            genres = selectedGenres,
+            order = order,
+            statusOngoing = statusOngoing,
+            statusCompleted = statusCompleted,
+            uncensored = uncensored,
+        )
+        if (firstPage.animes.isEmpty() || firstPage.totalRecords == 0) {
+            return@coroutineScope emptyList()
+        }
+        val remainingPages = if (firstPage.totalPages > 1) {
+            (2..firstPage.totalPages).map { p ->
+                async {
+                    fetchCatalogPage(
+                        page = p,
+                        genres = selectedGenres,
+                        order = order,
+                        statusOngoing = statusOngoing,
+                        statusCompleted = statusCompleted,
+                        uncensored = uncensored,
+                    ).animes
+                }
+            }.awaitAll().flatten()
+        } else {
+            emptyList()
+        }
+        (firstPage.animes + remainingPages).distinctBy { it.url }
+    }
+
+    private suspend fun sortByEpisodeCount(
+        animes: List<SAnime>,
+        descending: Boolean,
+    ): List<SAnime> = coroutineScope {
+        ensureMetadataCached(animes)
+        val countsByUrl = cacheMutex.withLock {
+            animes.associate { it.url to (serieMetadataCache[it.url]?.episodesCount ?: 0) }
+        }
+        val indexed = animes.withIndex()
+        val sorted = if (descending) {
+            indexed.sortedWith(
+                compareByDescending<IndexedValue<SAnime>> { countsByUrl[it.value.url] ?: 0 }
+                    .thenBy { it.index },
+            )
+        } else {
+            indexed.sortedWith(
+                compareBy<IndexedValue<SAnime>> { countsByUrl[it.value.url] ?: 0 }
+                    .thenBy { it.index },
+            )
+        }
+        sorted.map { it.value }
+    }
+
+    private suspend fun ensureMetadataCached(animes: List<SAnime>) = coroutineScope {
+        val toFetch = cacheMutex.withLock {
+            animes.filter { it.url !in serieMetadataCache }
+        }
+        toFetch.map { anime ->
+            async {
+                val metadata = fetchSerieMetadata(anime.url)
+                if (metadata != null) {
+                    cacheMutex.withLock {
+                        serieMetadataCache[anime.url] = metadata
+                    }
+                }
+            }
+        }.awaitAll()
     }
 
     private suspend fun fetchAndFilteredAnimes(
@@ -292,7 +418,7 @@ abstract class Hentaila :
             async {
                 genre to fetchCatalogPage(
                     page = 1,
-                    genre = genre,
+                    genres = listOf(genre),
                     order = order,
                     statusOngoing = statusOngoing,
                     statusCompleted = statusCompleted,
@@ -313,7 +439,7 @@ abstract class Hentaila :
                 async {
                     fetchCatalogPage(
                         page = p,
-                        genre = minGenre,
+                        genres = listOf(minGenre),
                         order = order,
                         statusOngoing = statusOngoing,
                         statusCompleted = statusCompleted,
@@ -332,12 +458,12 @@ abstract class Hentaila :
             (pageData.totalPages - 1).coerceAtLeast(0)
         }
         val uncachedCandidates = cacheMutex.withLock {
-            candidates.count { it.url !in serieGenresCache }
+            candidates.count { it.url !in serieMetadataCache }
         }
 
         // Choose the cheaper verification path:
         // - Path A: intersect catalog pages of the remaining genres when fewer requests are needed.
-        // - Path B: fetch individual /media/<slug>/__data.json genres when fewer uncached candidates exist.
+        // - Path B: fetch individual /media/<slug>/__data.json metadata when fewer uncached candidates exist.
         if (remainingGenrePages <= uncachedCandidates) {
             val allowedUrls = candidates.map { it.url }.toMutableSet()
 
@@ -350,7 +476,7 @@ abstract class Hentaila :
                         async {
                             fetchCatalogPage(
                                 page = p,
-                                genre = genre,
+                                genres = listOf(genre),
                                 order = order,
                                 statusOngoing = statusOngoing,
                                 statusCompleted = statusCompleted,
@@ -366,24 +492,11 @@ abstract class Hentaila :
             candidates.filter { it.url in allowedUrls }
         } else {
             val requiredGenres = selectedGenres.toSet()
-            val toFetch = cacheMutex.withLock {
-                candidates.filter { it.url !in serieGenresCache }
-            }
-
-            toFetch.map { anime ->
-                async {
-                    val genres = fetchSerieGenres(anime.url)
-                    if (genres != null) {
-                        cacheMutex.withLock {
-                            serieGenresCache[anime.url] = genres
-                        }
-                    }
-                }
-            }.awaitAll()
+            ensureMetadataCached(candidates)
 
             cacheMutex.withLock {
                 candidates.filter { anime ->
-                    val genres = serieGenresCache[anime.url]
+                    val genres = serieMetadataCache[anime.url]?.genres
                     genres != null && genres.containsAll(requiredGenres)
                 }
             }
@@ -392,7 +505,7 @@ abstract class Hentaila :
 
     private suspend fun fetchCatalogPage(
         page: Int,
-        genre: String,
+        genres: List<String>,
         order: String,
         statusOngoing: Boolean,
         statusCompleted: Boolean,
@@ -400,10 +513,12 @@ abstract class Hentaila :
     ): CatalogPageData {
         val urlBuilder = "$baseUrl/catalogo/__data.json".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("genre", genre)
 
+        genres.forEach { genre ->
+            urlBuilder.addQueryParameter("genre", genre)
+        }
         if (order.isNotEmpty()) {
-            urlBuilder.addQueryParameter("filter", order)
+            urlBuilder.addQueryParameter("order", order)
         }
         if (statusOngoing) {
             urlBuilder.addQueryParameter("status", "emision")
@@ -422,20 +537,20 @@ abstract class Hentaila :
         }
     }
 
-    private suspend fun fetchSerieGenres(animePath: String): Set<String>? {
+    private suspend fun fetchSerieMetadata(animePath: String): SerieMetadata? {
         val url = "$baseUrl$animePath/__data.json"
         return try {
             fetchSemaphore.withPermit {
                 client.newCall(GET(url, headers))
                     .awaitSuccess()
-                    .use(::parseSerieGenres)
+                    .use(::parseSerieMetadata)
             }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun parseSerieGenres(response: Response): Set<String>? {
+    private fun parseSerieMetadata(response: Response): SerieMetadata? {
         val document = response.parseAs<HentailaJsonDto>()
         for (node in document.nodes) {
             if (node?.uses?.params?.contains("slug") == true) {
@@ -443,14 +558,25 @@ abstract class Hentaila :
                 val root = data.getOrNull(0)?.jsonObject ?: continue
                 val mediaCode = root["media"]?.jsonPrimitive?.intOrNull ?: continue
                 val media = data.getOrNull(mediaCode)?.jsonObject ?: continue
-                val genresCode = media["genres"]?.jsonPrimitive?.intOrNull ?: return emptySet()
-                val genreIds = data.getOrNull(genresCode)?.jsonArray ?: return emptySet()
 
-                return genreIds.mapNotNull { idElem ->
-                    val genreIdx = idElem.jsonPrimitive.intOrNull ?: return@mapNotNull null
-                    val genreObj = data.getOrNull(genreIdx)?.jsonObject ?: return@mapNotNull null
-                    data.getString(genreObj, "slug")?.lowercase()
-                }.toSet()
+                val genres = media["genres"]?.jsonPrimitive?.intOrNull?.let { genresCode ->
+                    data.getOrNull(genresCode)?.jsonArray?.mapNotNull { idElem ->
+                        val genreIdx = idElem.jsonPrimitive.intOrNull ?: return@mapNotNull null
+                        val genreObj = data.getOrNull(genreIdx)?.jsonObject ?: return@mapNotNull null
+                        data.getString(genreObj, "slug")?.lowercase()
+                    }?.toSet()
+                }.orEmpty()
+
+                val episodesCount = media["episodesCount"]?.jsonPrimitive?.intOrNull
+                    ?.let { idx -> data.getOrNull(idx)?.jsonPrimitive?.intOrNull }
+                    ?: media["episodes"]?.jsonPrimitive?.intOrNull
+                        ?.let { idx -> data.getOrNull(idx)?.jsonArray?.size }
+                    ?: 0
+
+                return SerieMetadata(
+                    genres = genres,
+                    episodesCount = episodesCount,
+                )
             }
         }
         return null
@@ -692,7 +818,10 @@ abstract class Hentaila :
             arrayOf(
                 "<Seleccionar>" to "",
                 "Populares" to "popular",
-                "Recientes" to "recent",
+                "Agregados recientemente" to "latest_added",
+                "Capítulos recientes" to "latest_released",
+                "Más capítulos (Desc)" to ORDER_EPISODES_DESC,
+                "Menos capítulos (Asc)" to ORDER_EPISODES_ASC,
             ),
         )
 
